@@ -47,9 +47,9 @@ class _ResultsScreenState extends State<ResultsScreen> {
       exact: true,
       sizes: ['6.2 MB', '6.1 MB', '6.1 MB'],
       assets: [
-        'assets/images/beach1.jpg',
-        'assets/images/beach2.jpg',
-        'assets/images/beach3.jpg'
+        'assets/images/img01.png',
+        'assets/images/img01.png',
+        'assets/images/img01.png'
       ],
       colors: [
         [Color(0xFF5E7A86), Color(0xFFC9B79A)],
