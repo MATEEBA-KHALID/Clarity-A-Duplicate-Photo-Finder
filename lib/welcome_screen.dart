@@ -1,9 +1,10 @@
-import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'app_theme.dart';
 import 'common_widgets.dart';
 import 'choose_scan_screen.dart';
+import 'consent_screen.dart';
+import 'core/app_services.dart';
 
 class WelcomeScreen extends StatelessWidget {
   const WelcomeScreen({super.key});
@@ -53,10 +54,19 @@ class WelcomeScreen extends StatelessWidget {
               PrimaryButton(
                 label: 'Get started',
                 icon: Icons.arrow_forward,
-                onTap: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => const ChooseScanScreen()),
-                ),
+                onTap: () async {
+                  // first launch -> terms & privacy gate; after that straight to folder choice
+                  final hasSession = await api.hasSession;
+                  if (!context.mounted) return;
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => hasSession
+                          ? const ChooseScanScreen()
+                          : const ConsentScreen(),
+                    ),
+                  );
+                },
               ),
               const SizedBox(height: 14),
               Center(

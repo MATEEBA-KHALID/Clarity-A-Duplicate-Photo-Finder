@@ -3,54 +3,75 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'app_theme.dart';
 import 'common_widgets.dart';
+import 'consent_screen.dart';
+import 'core/app_services.dart';
+import 'core/format.dart';
+import 'core/scan/gallery_access.dart';
+import 'core/scan/scan_animation_binding.dart';
+import 'core/scan/scan_controller.dart';
 import 'results_screen.dart';
 
+/// The ring, percentage and step tiles are driven by the BACKEND's scan state
+/// (stage + progress streamed from /scans/{id}/events), not by a timer.
 class ScanningScreen extends StatefulWidget {
+  final List<FolderInfo> folders;
   final int totalPhotos;
-  const ScanningScreen({super.key, this.totalPhotos = 1828});
+  const ScanningScreen({super.key, required this.folders, required this.totalPhotos});
 
   @override
   State<ScanningScreen> createState() => _ScanningScreenState();
 }
 
-class _ScanningScreenState extends State<ScanningScreen>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-  bool _paused = false;
+class _ScanningScreenState extends State<ScanningScreen> {
+  late final ScanController _scan = ScanController(api);
+  bool _leaving = false;
 
   @override
   void initState() {
     super.initState();
-    // Demo only: simulates scan progress. Replace with real scan progress later.
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 8),
-    )..forward();
-    _controller.addStatusListener((s) {
-      if (s == AnimationStatus.completed && mounted) {
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(builder: (_) => const ResultsScreen()),
-        );
-      }
-    });
+    _scan.start(widget.folders);
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    final terminal = _scan.state?.isTerminal ?? false;
+    if (!terminal && !_leaving) _scan.cancel(); // leaving mid-scan cancels it on the server
+    _scan.dispose();
     super.dispose();
   }
 
-  void _togglePause() {
-    setState(() {
-      _paused = !_paused;
-      _paused ? _controller.stop() : _controller.forward();
+  void _openResults() {
+    Future.delayed(const Duration(milliseconds: 600), () {
+      if (!mounted || _leaving) return;
+      final s = _scan.state;
+      if (s == null) return;
+      _leaving = true;
+      Navigator.pushReplacement(
+        context,
+        MaterialPageRoute(builder: (_) => ResultsScreen(scan: s)),
+      );
     });
   }
 
-  String _fmt(int n) => n.toString().replaceAllMapped(
-      RegExp(r'(\d)(?=(\d{3})+$)'), (m) => '${m[1]},');
+  Future<void> _retry() async {
+    if (_scan.needsConsent || _scan.sessionExpired) {
+      final ok = await Navigator.push<bool>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => ConsentScreen(
+              reconsent: _scan.needsConsent, popOnSuccess: true),
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+    _scan.start(widget.folders);
+  }
+
+  Future<void> _cancel() async {
+    _leaving = true;
+    await _scan.cancel();
+    if (mounted) Navigator.pop(context);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -58,13 +79,18 @@ class _ScanningScreenState extends State<ScanningScreen>
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: AnimatedBuilder(
-            animation: _controller,
+          child: ListenableBuilder(
+            listenable: _scan,
             builder: (context, _) {
-              final p = _controller.value;
-              final done = (p * widget.totalPhotos).round();
-              final secs = ((1 - p) * 40).ceil();
-              final similarityDone = p >= 1;
+              final st = _scan.state;
+              final stage = st?.stage ?? 'created';
+              final failed = _scan.error != null || st?.status == 'failed';
+              final total = (st != null && st.total > 0) ? st.total : widget.totalPhotos;
+              final hashDone = const ['grouping', 'ranking', 'completed'].contains(stage);
+              final done = hashDone ? total : (st?.processed ?? 0);
+              final similarityDone = stage == 'completed';
+              final similarityRunning = stage == 'grouping' || stage == 'ranking';
+
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -81,10 +107,9 @@ class _ScanningScreenState extends State<ScanningScreen>
                                     fontSize: 19,
                                     fontWeight: FontWeight.w600,
                                     letterSpacing: -0.3)),
-                            Text('You can leave this screen',
+                            Text('Photos never leave your phone',
                                 style: GoogleFonts.inter(
-                                    fontSize: 12,
-                                    color: AppColors.textGrey)),
+                                    fontSize: 12, color: AppColors.textGrey)),
                           ],
                         ),
                       ),
@@ -96,23 +121,25 @@ class _ScanningScreenState extends State<ScanningScreen>
                     child: SizedBox(
                       width: 220,
                       height: 220,
-                      child: CustomPaint(
-                        painter: _RingPainter(p),
-                        child: Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text('${(p * 100).round()}%',
-                                  style: GoogleFonts.inter(
-                                      fontSize: 42,
-                                      fontWeight: FontWeight.w600,
-                                      letterSpacing: -1.5)),
-                              Text(
-                                  '${_fmt(done)} of ${_fmt(widget.totalPhotos)} photos',
-                                  style: GoogleFonts.inter(
-                                      fontSize: 12,
-                                      color: AppColors.textGrey)),
-                            ],
+                      child: ScanAnimationBinding(
+                        controller: _scan,
+                        onDone: _openResults,
+                        builder: (context, p, message, stage) => CustomPaint(
+                          painter: _RingPainter(p),
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text('${(p * 100).round()}%',
+                                    style: GoogleFonts.inter(
+                                        fontSize: 42,
+                                        fontWeight: FontWeight.w600,
+                                        letterSpacing: -1.5)),
+                                Text('${fmtInt(done)} of ${fmtInt(total)} items',
+                                    style: GoogleFonts.inter(
+                                        fontSize: 12, color: AppColors.textGrey)),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -121,68 +148,77 @@ class _ScanningScreenState extends State<ScanningScreen>
                   const SizedBox(height: 22),
                   Center(
                     child: Text(
-                      _paused
-                          ? 'Scan paused'
-                          : 'Comparing image details - this takes\nabout $secs seconds.',
+                      failed ? (_scan.error ?? 'The scan failed. Please try again.') : _scan.message,
                       textAlign: TextAlign.center,
                       style: GoogleFonts.inter(
-                          fontSize: 14,
-                          height: 1.5,
-                          color: AppColors.textGrey),
+                          fontSize: 14, height: 1.5, color: AppColors.textGrey),
                     ),
                   ),
                   const SizedBox(height: 28),
                   _stepTile(
-                    icon: Icons.check,
-                    filled: true,
+                    icon: hashDone ? Icons.check : Icons.fingerprint,
+                    filled: hashDone,
                     title: 'File-hash matching',
-                    subtitle: '42 exact copies found',
-                    status: 'DONE',
-                    statusColor: AppColors.primary,
+                    subtitle: hashDone
+                        ? 'All files fingerprinted on your device'
+                        : '${fmtInt(done)} of ${fmtInt(total)} fingerprinted',
+                    status: hashDone ? 'DONE' : (st == null ? 'WAITING' : 'ANALYZING'),
+                    statusColor: hashDone ? AppColors.primary : AppColors.amber,
                   ),
                   const SizedBox(height: 12),
                   _stepTile(
-                    icon: Icons.center_focus_strong_outlined,
-                    filled: false,
+                    icon: similarityDone ? Icons.check : Icons.center_focus_strong_outlined,
+                    filled: similarityDone,
                     title: 'Visual similarity',
-                    subtitle: 'Looking for edited and resized copies',
-                    status: similarityDone ? 'DONE' : 'ANALYZING',
-                    statusColor:
-                        similarityDone ? AppColors.primary : AppColors.amber,
+                    subtitle: similarityDone
+                        ? '${fmtInt(st?.groupsFound ?? 0)} duplicate sets found'
+                        : (similarityRunning
+                        ? _scan.message
+                        : 'Looking for edited and resized copies'),
+                    status: similarityDone
+                        ? 'DONE'
+                        : (similarityRunning ? 'ANALYZING' : 'WAITING'),
+                    statusColor: similarityDone
+                        ? AppColors.primary
+                        : (similarityRunning ? AppColors.amber : AppColors.textMuted),
                   ),
                   const SizedBox(height: 12),
-                  _currentFile(),
+                  _currentFolder(st?.currentFolder ?? '', done),
                   const Spacer(),
-                  GestureDetector(
-                    onTap: _togglePause,
-                    child: Container(
-                      height: 56,
-                      width: double.infinity,
-                      decoration: BoxDecoration(
-                        color: AppColors.card,
-                        borderRadius: BorderRadius.circular(40),
-                        border:
-                            Border.all(color: AppColors.border, width: 1),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                              _paused
-                                  ? Icons.play_arrow_rounded
-                                  : Icons.pause,
-                              color: AppColors.primary,
-                              size: 20),
-                          const SizedBox(width: 10),
-                          Text(_paused ? 'Resume scan' : 'Pause scan',
-                              style: GoogleFonts.inter(
-                                  color: AppColors.primary,
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w600)),
-                        ],
+                  if (failed)
+                    PrimaryButton(
+                      label: _scan.needsConsent
+                          ? 'Review terms'
+                          : (_scan.sessionExpired ? 'Sign in again' : 'Try again'),
+                      icon: Icons.refresh,
+                      onTap: _retry,
+                    )
+                  else
+                    GestureDetector(
+                      onTap: _cancel,
+                      child: Container(
+                        height: 56,
+                        width: double.infinity,
+                        decoration: BoxDecoration(
+                          color: AppColors.card,
+                          borderRadius: BorderRadius.circular(40),
+                          border: Border.all(color: AppColors.border, width: 1),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(Icons.close,
+                                color: AppColors.primary, size: 20),
+                            const SizedBox(width: 10),
+                            Text('Cancel scan',
+                                style: GoogleFonts.inter(
+                                    color: AppColors.primary,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w600)),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
                   const SizedBox(height: 24),
                 ],
               );
@@ -229,11 +265,14 @@ class _ScanningScreenState extends State<ScanningScreen>
                         fontSize: 14.5, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 2),
                 Text(subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: GoogleFonts.inter(
                         fontSize: 11.5, color: AppColors.textGrey)),
               ],
             ),
           ),
+          const SizedBox(width: 8),
           Text(status,
               style: GoogleFonts.inter(
                   fontSize: 10.5,
@@ -245,8 +284,9 @@ class _ScanningScreenState extends State<ScanningScreen>
     );
   }
 
-  Widget _currentFile() {
+  Widget _currentFolder(String folder, int done) {
     return Container(
+      width: double.infinity,
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: AppColors.card,
@@ -255,24 +295,29 @@ class _ScanningScreenState extends State<ScanningScreen>
       ),
       child: Row(
         children: [
-          const PhotoTile(
-            asset: 'assets/images/mountain.jpg',
+          Container(
             width: 42,
             height: 42,
-            radius: 8,
-            colors: [Color(0xFF5B7F8F), Color(0xFF2F4F4F)],
+            decoration: BoxDecoration(
+              color: AppColors.beigeTile,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: const Icon(Icons.folder_outlined,
+                size: 20, color: AppColors.primary),
           ),
           const SizedBox(width: 12),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('IMG_20260814_071226.jpg',
-                  style: GoogleFonts.inter(
-                      fontSize: 13, fontWeight: FontWeight.w500)),
-              Text('Camera · 4.8 MB',
-                  style: GoogleFonts.inter(
-                      fontSize: 11, color: AppColors.textGrey)),
-            ],
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(folder.isEmpty ? 'Preparing your folders' : 'Scanning $folder',
+                    style: GoogleFonts.inter(
+                        fontSize: 13, fontWeight: FontWeight.w500)),
+                Text('${fmtInt(done)} items processed',
+                    style: GoogleFonts.inter(
+                        fontSize: 11, color: AppColors.textGrey)),
+              ],
+            ),
           ),
         ],
       ),

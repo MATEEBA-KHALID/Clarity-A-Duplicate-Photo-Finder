@@ -1,110 +1,153 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'app_theme.dart';
-import 'common_widgets.dart';
 import 'cleanup_complete_screen.dart';
-
-/// Details shown under each photo (demo data).
-class _PhotoInfo {
-  final String name;
-  final String size;
-  final String res;
-  final String date;
-  final String asset;
-  final List<Color> colors;
-
-  const _PhotoInfo({
-    required this.name,
-    required this.size,
-    required this.res,
-    required this.date,
-    required this.asset,
-    required this.colors,
-  });
-}
+import 'common_widgets.dart';
+import 'core/api/api_errors.dart';
+import 'core/app_services.dart';
+import 'core/format.dart';
+import 'core/models/duplicate_models.dart';
+import 'core/scan/safe_delete.dart';
+import 'core/ui/asset_thumb.dart';
 
 class ComparePhotosScreen extends StatefulWidget {
-  /// Which set is shown first (1-based). The design shows "Set 2 of 12".
-  final int initialSet;
-  final int totalSets;
+  final String scanId;
 
-  /// Number of photos that will be removed, passed on to the final screen.
-  final int removedCount;
+  /// Only sets that have at least one photo marked for removal.
+  final List<DupSet> sets;
 
-  const ComparePhotosScreen({
-    super.key,
-    this.initialSet = 2,
-    this.totalSets = 12,
-    this.removedCount = 24,
-  });
+  const ComparePhotosScreen({super.key, required this.scanId, required this.sets});
 
   @override
   State<ComparePhotosScreen> createState() => _ComparePhotosScreenState();
 }
 
 class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
-  static const _original = _PhotoInfo(
-    name: 'IMG_2841.jpg',
-    size: '5.1 MB',
-    res: '4032 × 3024',
-    date: 'Aug 24, 2026',
-    asset: 'assets/images/garden1.jpg',
-    colors: [Color(0xFF8A9B5A), Color(0xFFE9E3C8)],
-  );
+  int _i = 0;
+  bool _keepOriginal = true; // left card (best pick) is kept
+  bool _busy = false;
 
-  static const _copy = _PhotoInfo(
-    name: 'IMG_2841_edit.jpg',
-    size: '4.2 MB',
-    res: '3024 × 2268',
-    date: 'Aug 24, 2026',
-    asset: 'assets/images/garden2.jpg',
-    colors: [Color(0xFF4F6B3A), Color(0xFFD9D5B8)],
-  );
+  DupSet get _set => widget.sets[_i];
+  DupMember get _left => _set.keep.first;
+  DupMember get _right => _set.remove.first;
+  bool get _isLast => _i >= widget.sets.length - 1;
 
-  late int _set = widget.initialSet;
-  bool _keepOriginal = true;
-
-  bool get _isLast => _set >= widget.totalSets;
-
-  void _next() {
-    if (_isLast) {
-      // Remove every earlier screen except the first, so Back can't return
-      // into a finished cleanup.
-      Navigator.pushAndRemoveUntil(
-        context,
-        MaterialPageRoute(
-          builder: (_) => CleanupCompleteScreen(removed: widget.removedCount),
-        ),
-        (route) => route.isFirst,
-      );
-    } else {
-      setState(() {
-        _set++;
-        _keepOriginal = true;
-      });
+  /// Writes the user's choice for the current set back into the model.
+  void _commit() {
+    if (!_keepOriginal) {
+      final l = _left, r = _right;
+      l.delete = true;
+      r.delete = false;
     }
   }
 
-  void _zoom(_PhotoInfo p) {
+  Future<void> _next() async {
+    if (_busy) return;
+    _commit();
+    if (!_isLast) {
+      setState(() {
+        _i++;
+        _keepOriginal = true;
+      });
+      return;
+    }
+    await _finish();
+  }
+
+  /// One Trash request for everything, then tell the backend what was really removed.
+  Future<void> _finish() async {
+    setState(() => _busy = true);
+    try {
+      final keepIds = <String>[];
+      final deleteIds = <String>[];
+      for (final s in widget.sets) {
+        keepIds.addAll(s.keep.map((m) => m.assetId));
+        deleteIds.addAll(s.remove.map((m) => m.assetId));
+      }
+      final removed =
+      (await SafeDelete.moveToTrash(keepIds: keepIds, deleteIds: deleteIds)).toSet();
+
+      var removedCount = 0, recovered = 0;
+      for (final s in widget.sets) {
+        final deleted = s.remove.where((m) => removed.contains(m.assetId)).toList();
+        if (deleted.isEmpty) continue; // nothing removed -> leave the set open
+        final r = await api.resolveGroup(
+          widget.scanId,
+          s.id,
+          keep: s.keep.map((m) => m.assetId).toList(),
+          deleted: deleted.map((m) => m.assetId).toList(),
+        );
+        removedCount += (r['deleted_count'] as num).toInt();
+        recovered += (r['bytes_recovered'] as num).toInt();
+      }
+      if (!mounted) return;
+      if (removedCount == 0) {
+        setState(() => _busy = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('No photos were moved to Trash.')));
+        return;
+      }
+      // Remove every earlier screen except the first, so Back can't return into a finished cleanup.
+      Navigator.pushAndRemoveUntil(
+        context,
+        MaterialPageRoute(
+          builder: (_) => CleanupCompleteScreen(
+              scanId: widget.scanId,
+              removed: removedCount,
+              recoveredBytes: recovered),
+        ),
+            (route) => route.isFirst,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(friendlyError(e))));
+    }
+  }
+
+  void _zoom(DupMember m) {
     showDialog(
       context: context,
       builder: (_) => Dialog(
         backgroundColor: Colors.transparent,
         insetPadding: const EdgeInsets.all(20),
         child: InteractiveViewer(
-          child: PhotoTile(
-            asset: p.asset,
-            colors: p.colors,
-            height: 420,
-            radius: 20,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(20),
+            child: SizedBox(
+              height: 420,
+              child: AssetThumb(m.assetId, size: 1200, fit: BoxFit.contain),
+            ),
           ),
         ),
       ),
     );
   }
 
+  String _insight() {
+    final extra = _set.remove.length - 1;
+    final more = extra > 0
+        ? ' $extra more similar ${extra == 1 ? 'photo' : 'photos'} in this set will also be removed.'
+        : '';
+    if (!_keepOriginal) {
+      return 'You are keeping the copy instead of the recommended photo.$more';
+    }
+    final a = _left, b = _right;
+    String detail;
+    if (a.pixels > b.pixels && b.pixels > 0) {
+      detail = '${((a.pixels - b.pixels) * 100 / b.pixels).round()}% more resolution';
+    } else if (a.sizeBytes > b.sizeBytes) {
+      detail = 'a larger, higher-quality file';
+    } else {
+      detail = 'the best overall quality in this set';
+    }
+    return 'The recommended photo has $detail.$more';
+  }
+
   @override
   Widget build(BuildContext context) {
+    final left = _left, right = _right;
     return Scaffold(
       body: SafeArea(
         child: Padding(
@@ -134,8 +177,8 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
                       children: [
                         Expanded(
                           child: _photoCard(
-                            label: 'ORIGINAL',
-                            info: _original,
+                            label: 'BEST PICK',
+                            m: left,
                             keep: _keepOriginal,
                             onTap: () => setState(() => _keepOriginal = true),
                           ),
@@ -144,7 +187,7 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
                         Expanded(
                           child: _photoCard(
                             label: 'COPY',
-                            info: _copy,
+                            m: right,
                             keep: !_keepOriginal,
                             onTap: () => setState(() => _keepOriginal = false),
                           ),
@@ -162,16 +205,18 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
                     child: SecondaryButton(
                       label: 'Swap',
                       icon: Icons.swap_horiz,
-                      onTap: () =>
-                          setState(() => _keepOriginal = !_keepOriginal),
+                      onTap: () => setState(() => _keepOriginal = !_keepOriginal),
                     ),
                   ),
                   const SizedBox(width: 12),
                   Expanded(
-                    child: PrimaryButton(
-                      label: _isLast ? 'Finish' : 'Next set',
-                      icon: Icons.arrow_forward,
-                      onTap: _next,
+                    child: Opacity(
+                      opacity: _busy ? 0.6 : 1,
+                      child: PrimaryButton(
+                        label: _busy ? 'Moving…' : (_isLast ? 'Finish' : 'Next set'),
+                        icon: Icons.arrow_forward,
+                        onTap: _next,
+                      ),
                     ),
                   ),
                 ],
@@ -188,7 +233,10 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
     return Row(
       children: [
         CircleIconButton(
-            icon: Icons.arrow_back, onTap: () => Navigator.pop(context)),
+            icon: Icons.arrow_back,
+            onTap: () {
+              if (!_busy) Navigator.pop(context);
+            }),
         const SizedBox(width: 12),
         Expanded(
           child: Column(
@@ -199,7 +247,7 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
                       fontSize: 19,
                       fontWeight: FontWeight.w700,
                       letterSpacing: -0.3)),
-              Text('Set $_set of ${widget.totalSets} · 96% similar',
+              Text('Set ${_i + 1} of ${widget.sets.length} · ${_set.badge}',
                   style: GoogleFonts.inter(
                       fontSize: 12, color: AppColors.textGrey)),
             ],
@@ -212,7 +260,7 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
 
   Widget _zoomChip() {
     return GestureDetector(
-      onTap: () => _zoom(_keepOriginal ? _original : _copy),
+      onTap: () => _zoom(_keepOriginal ? _left : _right),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
@@ -237,7 +285,7 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
 
   Widget _photoCard({
     required String label,
-    required _PhotoInfo info,
+    required DupMember m,
     required bool keep,
     required VoidCallback onTap,
   }) {
@@ -276,9 +324,9 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
             AspectRatio(
               aspectRatio: 0.74,
               child: PhotoTile(
-                asset: info.asset,
-                colors: info.colors,
+                colors: const [Color(0xFF8A9B5A), Color(0xFFE9E3C8)],
                 radius: 18,
+                child: AssetThumb(m.assetId, size: 600),
               ),
             ),
             const SizedBox(height: 10),
@@ -287,14 +335,14 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(info.name,
+                  Text(m.folder,
                       overflow: TextOverflow.ellipsis,
                       style: GoogleFonts.inter(
                           fontSize: 11.5, fontWeight: FontWeight.w700)),
                   const SizedBox(height: 4),
-                  _detailRow('SIZE', info.size),
-                  _detailRow('RES', info.res),
-                  _detailRow('DATE', info.date),
+                  _detailRow('SIZE', formatBytes(m.sizeBytes)),
+                  _detailRow('RES', m.pixels > 0 ? '${m.width} × ${m.height}' : '—'),
+                  _detailRow('DATE', formatDate(m.createdTs)),
                   const SizedBox(height: 2),
                 ],
               ),
@@ -335,9 +383,7 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
         children: [
           Text(k,
               style: GoogleFonts.inter(
-                  fontSize: 9.5,
-                  letterSpacing: 0.6,
-                  color: AppColors.textMuted)),
+                  fontSize: 9.5, letterSpacing: 0.6, color: AppColors.textMuted)),
           Text(v,
               style: GoogleFonts.inter(
                   fontSize: 10.5, fontWeight: FontWeight.w600)),
@@ -356,17 +402,11 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
       ),
       child: Row(
         children: [
-          const Icon(Icons.verified_outlined,
-              size: 18, color: AppColors.primary),
+          const Icon(Icons.verified_outlined, size: 18, color: AppColors.primary),
           const SizedBox(width: 12),
           Expanded(
-            child: Text(
-              _keepOriginal
-                  ? 'The original is sharper and has 34% more resolution.'
-                  : 'The copy is edited and has lower resolution than the original.',
-              style: GoogleFonts.inter(
-                  fontSize: 11.5, color: AppColors.primary),
-            ),
+            child: Text(_insight(),
+                style: GoogleFonts.inter(fontSize: 11.5, color: AppColors.primary)),
           ),
         ],
       ),
