@@ -18,7 +18,7 @@ class CleanupCompleteScreen extends StatelessWidget {
   const CleanupCompleteScreen({
     super.key,
     this.removed = 24,
-    this.recovered = '1.84 GB',
+    this.recovered = '1.84 GB', required String scanId, required int recoveredBytes,
   });
 
   @override
