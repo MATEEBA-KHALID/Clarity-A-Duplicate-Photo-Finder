@@ -1,169 +1,215 @@
-# Clarity (Flutter app)
+# Clarity Backend
 
-**Clarity** is an Android app that finds duplicate and visually similar photos and videos and helps you decide which copy to keep. Your photos stay on your phone: the app creates a small fingerprint of each photo on the device and sends only those fingerprints to the [Clarity backend](../backend/README.md).
+FastAPI backend for **Clarity**, a privacy-first duplicate photo finder for Android.
 
-<!-- Add screenshots from the running app, for example:
-<p align="center">
-  <img src="docs/screenshots/welcome.png" width="160">
-  <img src="docs/screenshots/consent.png" width="160">
-  <img src="docs/screenshots/choose_scan.png" width="160">
-  <img src="docs/screenshots/scanning.png" width="160">
-</p>
--->
+The app never uploads photos. It computes fingerprints on the phone and sends only those. This server groups the fingerprints into duplicate sets, ranks the best photo in each set, streams live scan progress to the app, and records cleanup statistics under an anonymous user ID.
+
+> Companion repo / folder: the Flutter app lives in [`../app`](../app/README.md).
 
 ---
 
 ## Contents
-- [Features](#features)
-- [How it works](#how-it-works)
-- [Screens](#screens)
+- [What it does](#what-it-does)
+- [What the server receives (and never receives)](#what-the-server-receives-and-never-receives)
 - [Tech stack](#tech-stack)
 - [Project structure](#project-structure)
-- [Getting started](#getting-started)
+- [Quick start](#quick-start)
 - [Configuration](#configuration)
-- [Privacy and safety](#privacy-and-safety)
-- [Status and known limitations](#status-and-known-limitations)
-- [Troubleshooting](#troubleshooting)
-- [Team](#team)
+- [API overview](#api-overview)
+- [Scan lifecycle](#scan-lifecycle)
+- [Detection engine](#detection-engine)
+- [Security design](#security-design)
+- [Testing](#testing)
+- [Docker](#docker)
+- [Known limitations](#known-limitations)
+- [Before going to production](#before-going-to-production)
 
 ---
 
-## Features
-- **Consent first.** Terms and Privacy are shown before anything else. Declining closes the app.
-- **Gallery permission and real folders.** Folders are listed with item counts; messaging-app folders are shown as **WhatsApp**.
-- **On-device fingerprinting.** SHA-256, a 64-bit perceptual hash, a blur score and basic metadata, computed in a background isolate so the UI stays smooth.
-- **Exact and similar detection.** Duplicates are grouped by the server; the similarity threshold is adjustable (default 8 of 64 bits).
-- **Live scan animation.** The progress ring follows real server progress (Server-Sent Events, with an 800 ms polling fallback).
-- **Best-photo suggestion.** The sharpest, highest-resolution copy is pre-selected to keep. You can change it.
-- **Safe deletion.** At least one photo in every set is always kept. On Android 11 and later, removed photos go to the system Trash so they can be restored.
-- **Cleanup history.** The final screen shows space recovered and recent scans.
+## What it does
+- **Consent gate:** a scan can only start for a user who accepted the current Terms and Privacy versions. The server enforces this, not just the screen.
+- **Anonymous accounts:** each install gets an anonymous user ID, a short-lived access token and a one-time refresh token.
+- **Duplicate detection:** exact copies, visually similar photos, bursts and videos.
+- **Best-photo ranking:** one recommended photo per set, with a per-photo similarity score.
+- **Live progress:** a Server-Sent Events stream drives the app's scanning animation from real backend state.
+- **Cleanup records:** stores which photos the user kept or removed, and rejects any request that keeps none.
+- **Data minimisation:** old fingerprints and groups are purged automatically. Users can delete their account and all data.
 
-## How it works
-1. **Consent and registration.** The app creates a random install ID, stores it in encrypted storage and registers an anonymous account with the backend.
-2. **Choose what to scan.** After the user allows gallery access, folders are listed and selected.
-3. **Scan.** For each photo the phone computes its fingerprint and uploads it in batches of 50. The server groups them in the background.
-4. **Review.** Results show exact and similar sets. The Compare screen lets you pick what to keep.
-5. **Clean up.** Chosen photos are moved to the Trash on the phone first. Only then does the app tell the server what was removed.
+## What the server receives (and never receives)
 
-## Screens
-| # | Screen | File |
-|---|---|---|
-| 1 | Welcome | `lib/welcome_screen.dart` |
-| 2 | Consent (Terms and Privacy) | `lib/consent_screen.dart` |
-| 3 | Choose Scan (permission and folders) | `lib/choose_scan_screen.dart` |
-| 4 | Scanning (live progress ring) | `lib/scanning_screen.dart` |
-| 5 | Results (All / Exact / Similar) | `lib/results_screen.dart` |
-| 6 | Compare Photos | `lib/compare_photos_screen.dart` |
-| 7 | Cleanup Complete | `lib/cleanup_complete_screen.dart` |
+| Received per photo | Never received |
+|---|---|
+| SHA-256 digest | Photo pixels or thumbnails |
+| 64-bit perceptual hash (pHash) | File names |
+| Blur score | File paths |
+| File size, width, height, timestamp | |
+| Folder label and an opaque gallery asset ID | |
+| Optional AI embedding (8–512 floats) | |
 
 ## Tech stack
-| Purpose | Package / tool |
+| Area | Technology |
 |---|---|
-| UI | Flutter (Dart), Material 3, `google_fonts` (Inter) |
-| Gallery access | `photo_manager` |
-| Networking | `dio` (with automatic token refresh) |
-| Secure storage | `flutter_secure_storage` (encrypted shared preferences) |
-| Fingerprinting | `crypto`, `image`, `Isolate.run` |
-| Android | `minSdk 23`, Java/Kotlin 17 |
+| Framework | FastAPI, Uvicorn |
+| Database | SQLAlchemy 2.0, SQLite in WAL mode (PostgreSQL-ready) |
+| Validation | Pydantic v2 (unknown fields rejected) |
+| Auth | PyJWT (HS256), rotating refresh tokens |
+| Analysis | NumPy |
+| Tests | pytest, httpx |
+| Container | Docker (Python 3.12 slim, non-root user) |
 
 ## Project structure
 ```
-app/
-├── android/app/
-│   ├── build.gradle.kts                  # minSdk 23, Java 17
-│   └── src/debug/AndroidManifest.xml     # debug only: INTERNET + cleartext HTTP
-└── lib/
-    ├── main.dart
-    ├── app_theme.dart                    # colours, typography
-    ├── common_widgets.dart               # PrimaryButton, SecondaryButton, CircleIconButton, PhotoTile
-    ├── legal_text.dart                   # Terms and Privacy text (placeholder)
-    ├── *_screen.dart                     # the 7 screens
-    └── core/
-        ├── api/                          # ClarityApi, TokenStore, ApiConfig, error mapping
-        ├── scan/                         # ScanController, FingerprintEngine, GalleryAccess,
-        │                                 # SafeDelete, scan animation binding
-        ├── models/                       # DupSet, DupMember
-        ├── ui/                           # AssetThumb (real thumbnails)
-        ├── format.dart
-        └── app_services.dart             # shared ClarityApi instance
+backend/
+├── app/
+│   ├── main.py          # app factory, middleware, router wiring
+│   ├── config.py        # settings and production checks
+│   ├── db.py            # engine and sessions
+│   ├── models.py        # 9 tables
+│   ├── schemas.py       # request/response models
+│   ├── security.py      # hashing, HMAC, JWT helpers, admin key check
+│   ├── tokens.py        # token issue / rotate / revoke
+│   ├── deps.py          # auth + consent dependencies
+│   ├── middleware.py    # security headers, body limit, rate limit
+│   ├── audit.py         # audit log helper
+│   ├── maintenance.py   # retention purge loop
+│   ├── analysis.py      # duplicate detection engine (database-free)
+│   ├── services.py      # scan lifecycle, progress, background analysis
+│   └── routers/         # auth, legal, me, scans, admin
+├── tests/               # test_api.py, test_engine.py
+├── requirements.txt
+├── Dockerfile
+└── .env.example
 ```
-The hero image on the Welcome screen is `assets/images/img01.png` (declared in `pubspec.yaml`).
 
-## Getting started
+## Quick start
 
-### Prerequisites
-- Flutter SDK (stable) and Android Studio with the Android SDK
-- **JDK 21** for the Android build. Newer JDKs, such as Java 25, can break the Gradle build. Set `JAVA_HOME` to JDK 21 and run `flutter config --jdk-dir "<path-to-jdk-21>"`.
-- A running [Clarity backend](../backend/README.md)
+Requirements: Python 3.12 (the version the Docker image uses).
 
-### 1. Start the backend
 ```bash
 cd backend
-python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-uvicorn app.main:app --host 0.0.0.0 --port 8000
-```
-Keep it running. On Windows, allow Python through the firewall if asked.
-
-### 2. Install app dependencies
-```bash
-cd app
-flutter clean
-flutter pub get
+cp .env.example .env               # development: you can leave secrets empty
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-### 3. Run the app
-The backend address is set at build time with `CLARITY_API`.
-
-| Where you run | Command |
-|---|---|
-| Android emulator | `flutter run --dart-define=CLARITY_API=http://10.0.2.2:8000` |
-| Real phone (same Wi-Fi as your PC) | `flutter run --dart-define=CLARITY_API=http://<YOUR_PC_IP>:8000` |
-
-In Android Studio, put the `--dart-define=...` text in **Run → Edit Configurations → Additional run args**.
-
-Plain `http://` works only in **debug** builds, because the debug manifest enables cleartext traffic. Release builds must use HTTPS.
-
-### What you should see
-Welcome → Get started → Terms & Privacy (Agree) → Allow gallery access → pick folders → Scan → live progress from the server → results → compare → Trash → Cleanup complete. The backend terminal logs register, progress, fingerprints, complete, groups and resolve calls.
+- Health check: `GET http://localhost:8000/api/v1/health`
+- Interactive docs: `http://localhost:8000/docs` (**development only**, disabled in production)
+- Android emulator reaches your PC at `http://10.0.2.2:8000`. A real phone uses your PC's LAN IP.
+- If you upgraded from an older version, delete the old `clarity.db` file first (the schema changed).
 
 ## Configuration
-| Setting | Where | Default |
-|---|---|---|
-| Backend URL | `--dart-define=CLARITY_API=...` (`lib/core/api/api_config.dart`) | `https://api.example.com` (placeholder, you must override it) |
-| App version sent to the server | `ApiConfig.appVersion` | `1.0.0` |
-| Terms and Privacy text | `lib/legal_text.dart` | Placeholder, replace before publishing |
+Settings are read from environment variables (or `.env`). All start with `CLARITY_`.
 
-## Privacy and safety
-- **Uploaded:** SHA-256 digest, 64-bit perceptual hash, blur score, size, width, height, timestamp, folder label and an opaque gallery ID.
-- **Never uploaded:** photo pixels, thumbnails, file names or file paths.
-- Access and refresh tokens and the install ID are kept in encrypted storage on the device.
-- Deleting is always the user's decision, and the app refuses to remove the last photo of a set.
-- The server enforces consent: without a current consent record, scan requests are rejected.
-
-## Status and known limitations
-| Area | Status |
+| Variable | Default / rule |
 |---|---|
-| 7 screens, consent, permission, folders, scan, results, compare, cleanup | Implemented |
-| On-device fingerprinting and live progress | Implemented |
-| Lifetime statistics, weekly report, gallery insights, account deletion | Backend ready, **not yet shown in the app** |
-| AI embedding similarity | Backend supports it, **the app does not send embeddings yet** |
-| Rotated or mirrored copies, large crops | Not reliably detected by the perceptual hash |
-| Release build over HTTPS, Play Store listing | Not done |
+| `CLARITY_ENV` | `development`. Set `production` to enforce strong secrets and disable docs. |
+| `CLARITY_JWT_SECRET` | Required in production, at least 48 characters. |
+| `CLARITY_PEPPER` | Required in production, at least 32 characters. Used to HMAC install IDs and IPs. |
+| `CLARITY_ADMIN_KEY_SHA256` | SHA-256 hex of your admin key. |
+| `CLARITY_DATABASE_URL` | `sqlite:///./data/clarity.db` (set a PostgreSQL URL for scale). |
+| `CLARITY_TERMS_VERSION`, `CLARITY_PRIVACY_VERSION` | Current policy versions. Changing them forces re-consent. |
+| `CLARITY_TERMS_URL`, `CLARITY_PRIVACY_URL` | Links returned by `/legal/current`. |
+| `CLARITY_ACCESS_TTL_MIN` / `CLARITY_REFRESH_TTL_DAYS` | `15` minutes / `30` days. |
+| `CLARITY_RETENTION_DAYS` | `30` (fingerprints and groups). Audit logs are kept 90 days. |
+| `CLARITY_TRUST_PROXY_HOPS` | Number of reverse-proxy hops to trust for `X-Forwarded-For`. `0` ignores the header. |
+| `CLARITY_CORS_ORIGINS` | Empty by default. |
 
-Other notes:
-- Terms and Privacy text is placeholder text.
-- The Welcome screen text "Nothing leaves your phone" is not exact, because fingerprints do leave the phone. Suggested wording: "Your photos never leave your phone."
-- Videos use a quick hash (first and last 1 MB plus size) and a thumbnail hash.
-- On Android 10 and lower, deletion is permanent because the system Trash is not available.
-- Automated tests currently cover the backend only. App testing on devices should be recorded by the team.
+Generate secrets:
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(64))"
+python -c "import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())" 'YOUR-LONG-ADMIN-KEY'
+```
 
-## Troubleshooting
-| Problem | Fix |
-|---|---|
-| Gradle or Java error such as "Unsupported class file major version" | Use JDK 21, set `JAVA_HOME`, run `flutter config --jdk-dir`, then `./gradlew --stop`, `flutter clean`, `flutter run`. |
-| App cannot reach the server | Emulator: use `10.0.2.2`. Phone: same Wi-Fi, correct PC IP, firewall allows port 8000. Make sure the backend was started with `--host 0.0.0.0`. |
-| "Cleartext HTTP not permitted" | Run a debug build, or use HTTPS. |
-| Backend errors after an update | Delete the old `clarity.db` and restart the backend. |
-| No folders listed | Grant photo/video access when asked. If you denied it twice, enable it in system Settings. |
+> **Never commit `.env`, database files or real secrets.** Only `.env.example` belongs in the repository.
 
+## API overview
+All routes are under `/api/v1`. "Consent" means the server also requires a current consent record (otherwise `403 consent_required`).
+
+| Method | Path | Access | Purpose |
+|---|---|---|---|
+| GET | `/health` | Public | Liveness |
+| GET | `/legal/current` | Public | Current Terms/Privacy versions and URLs |
+| POST | `/auth/register` | Public, rate limited | Create anonymous user with consent; returns tokens |
+| POST | `/auth/refresh` | Refresh token | Rotate refresh token, issue a new pair |
+| POST | `/auth/logout` | Refresh token | Revoke the token family |
+| GET | `/me` | Bearer | Current user summary |
+| POST | `/me/consent` | Bearer | Record re-consent after a policy change |
+| DELETE | `/me` | Bearer | Delete the account and all its data |
+| GET | `/me/stats` | Bearer + consent | Lifetime totals and achievements |
+| GET | `/me/report/weekly` | Bearer + consent | Seven-day cleanup report |
+| POST | `/scans` | Bearer + consent | Create a scan session |
+| GET | `/scans` | Bearer + consent | Scan history |
+| GET | `/scans/{id}` | Bearer + consent | Scan state |
+| POST | `/scans/{id}/progress` | Bearer + consent | Report stage and totals |
+| POST | `/scans/{id}/fingerprints` | Bearer + consent | Upload a batch (max 200) |
+| POST | `/scans/{id}/complete` | Bearer + consent | Start analysis |
+| POST | `/scans/{id}/cancel` | Bearer + consent | Cancel a scan |
+| DELETE | `/scans/{id}` | Bearer + consent | Delete a scan and its fingerprints |
+| GET | `/scans/{id}/events` | Bearer + consent | SSE progress stream |
+| GET | `/scans/{id}/groups` | Bearer + consent | Duplicate groups (paged, filter by kind) |
+| POST | `/scans/{id}/groups/{gid}/resolve` | Bearer + consent | Record which photos were kept/removed |
+| GET | `/scans/{id}/insights/{kind}` | Bearer + consent | `blurry`, `screenshots` or `large` |
+| GET | `/admin/stats` | `X-Admin-Key` | Aggregate anonymous usage |
+| GET | `/admin/users` | `X-Admin-Key` | Anonymous users with scan counts |
+
+## Scan lifecycle
+1. `POST /auth/register` after the user accepts the Terms and Privacy Policy.
+2. `POST /scans` creates a session (similarity threshold 0–16, default 8).
+3. The app uploads fingerprints with `POST /scans/{id}/fingerprints` (the app sends 50 per request) and reports progress.
+4. `POST /scans/{id}/complete` starts the analysis in a background task.
+5. `GET /scans/{id}/events` streams `{status, stage, progress, message, processed, total}` until the scan is `completed`, `failed` or `cancelled`.
+6. `GET /scans/{id}/groups` returns the duplicate sets. After the user decides, `POST .../resolve` records the result.
+
+## Detection engine
+Implemented in `app/analysis.py` (no database access, so it is easy to test).
+
+- **Exact:** identical SHA-256.
+- **Visual:** perceptual-hash Hamming distance at most the threshold, with an aspect-ratio check. A flat (uniform) hash never matches.
+- **Optional AI:** cosine similarity of at least 0.95 on embeddings sent by the client. The server supports it, but the current Flutter app does not send embeddings yet.
+- **Clustering:** union-find. Groups larger than 40 are re-split with a stricter cut-off so a long chain of loosely similar photos cannot become one giant group.
+- **Bursts:** three or more shots within 10 seconds.
+- **Ranking:** sharpness 0.45, resolution 0.30, file size 0.15, not from a messaging folder 0.10.
+
+## Security design
+- Anonymous IDs only. The install ID is stored as `HMAC(pepper, install_id)`, and IP addresses only as keyed hashes.
+- Access tokens: JWT HS256, 15 minutes, algorithm pinned, issuer/audience/expiry/jti required.
+- Refresh tokens: opaque, stored as SHA-256 hashes, one-time use. Reusing a rotated token revokes the whole token family.
+- Server-side consent gate on every scan endpoint, with consent versions recorded.
+- Every scan and group is looked up by user ID. Someone else's resource returns `404`, not `403`.
+- Strict schemas (unknown fields rejected), 2 MB body cap, batch size limits, validation errors that never echo input.
+- Per-IP sliding-window rate limits (10/min for auth routes, 240/min otherwise), security headers, no API docs in production, generic 500 errors with a request ID.
+- Production refuses to start with a JWT secret under 48 characters or a pepper under 32.
+- Admin key checked as a SHA-256 digest in constant time. A wrong key returns `404`.
+- Retention: fingerprints and groups purged after 30 days, audit log after 90 days. `DELETE /me` cascades to everything.
+
+## Testing
+```bash
+cd backend
+pytest
+```
+The suite has **19 tests**: 10 API/security tests (`tests/test_api.py`) and 9 engine tests (`tests/test_engine.py`) covering registration and consent, authorization, token rotation and reuse detection, full scan flow, SSE, account deletion, exact/similar/burst grouping, giant-chain splitting, embeddings, insights and a 5,000-asset performance check.
+
+## Docker
+```bash
+cd backend
+docker build -t clarity-backend .
+docker run -p 8000:8000 --env-file .env -v clarity-data:/srv/data clarity-backend
+```
+The image runs as a non-root user with a single worker (SQLite and the in-memory rate limiter assume one process). Run it behind a TLS-terminating reverse proxy (nginx, Caddy or a cloud load balancer) and set `CLARITY_TRUST_PROXY_HOPS` to match.
+
+## Known limitations
+- Terms and Privacy text is a placeholder in the app. The server only returns versions and URLs.
+- The rate limiter and refresh-token handling assume a single process. Use Redis or a gateway when running several workers.
+- SQLite suits a single server. Use PostgreSQL for scale and add database migrations (for example Alembic).
+- The perceptual hash is not rotation- or mirror-invariant, and large crops (about 10%) are only partly detected at the default threshold.
+- Registration is open to anyone with the app. Consider Play Integrity checks to stop scripted sign-ups.
+- Tests cover the API and engine. There is no load test or penetration test yet.
+
+## Before going to production
+- [ ] Set `CLARITY_ENV=production` and real secrets
+- [ ] Serve over HTTPS and set `CLARITY_TRUST_PROXY_HOPS`
+- [ ] Replace placeholder Terms/Privacy and update the version variables
+- [ ] Back up the database and set up monitoring
+- [ ] Add dependency scanning and a security review
