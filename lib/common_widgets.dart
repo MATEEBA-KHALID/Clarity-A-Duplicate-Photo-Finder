@@ -94,33 +94,6 @@ class SecondaryButton extends StatelessWidget {
   }
 }
 
-/// Small white circular icon button (back, shield, more).
-class CircleIconButton extends StatelessWidget {
-  final IconData icon;
-  final VoidCallback? onTap;
-
-  const CircleIconButton({super.key, required this.icon, this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: AppColors.card,
-      shape: const CircleBorder(
-        side: BorderSide(color: AppColors.border, width: 0.8),
-      ),
-      child: InkWell(
-        customBorder: const CircleBorder(),
-        onTap: onTap,
-        child: SizedBox(
-          width: 44,
-          height: 44,
-          child: Icon(icon, size: 20, color: AppColors.textDark),
-        ),
-      ),
-    );
-  }
-}
-
 /// Photo placeholder. Loads [asset] if it exists, otherwise shows a gradient.
 class PhotoTile extends StatelessWidget {
   final String? asset;
