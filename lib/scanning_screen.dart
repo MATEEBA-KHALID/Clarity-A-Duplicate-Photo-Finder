@@ -113,7 +113,6 @@ class _ScanningScreenState extends State<ScanningScreen> {
                           ],
                         ),
                       ),
-                      const CircleIconButton(icon: Icons.more_vert),
                     ],
                   ),
                   const SizedBox(height: 28),
