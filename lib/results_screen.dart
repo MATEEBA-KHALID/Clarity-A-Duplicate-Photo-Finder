@@ -191,7 +191,6 @@ class _ResultsScreenState extends State<ResultsScreen> {
             ],
           ),
         ),
-        const CircleIconButton(icon: Icons.more_vert),
       ],
     );
   }
