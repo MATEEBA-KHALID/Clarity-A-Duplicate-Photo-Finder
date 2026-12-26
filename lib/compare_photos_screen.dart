@@ -232,11 +232,6 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
   Widget _header(BuildContext context) {
     return Row(
       children: [
-        CircleIconButton(
-            icon: Icons.arrow_back,
-            onTap: () {
-              if (!_busy) Navigator.pop(context);
-            }),
         const SizedBox(width: 12),
         Expanded(
           child: Column(
@@ -253,7 +248,6 @@ class _ComparePhotosScreenState extends State<ComparePhotosScreen> {
             ],
           ),
         ),
-        const CircleIconButton(icon: Icons.more_vert),
       ],
     );
   }
