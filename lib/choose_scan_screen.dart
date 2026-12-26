@@ -172,8 +172,6 @@ class _ChooseScanScreenState extends State<ChooseScanScreen> {
   Widget _header(BuildContext context) {
     return Row(
       children: [
-        CircleIconButton(
-            icon: Icons.arrow_back, onTap: () => Navigator.pop(context)),
         const SizedBox(width: 12),
         Expanded(
           child: Column(
@@ -190,7 +188,6 @@ class _ChooseScanScreenState extends State<ChooseScanScreen> {
             ],
           ),
         ),
-        const CircleIconButton(icon: Icons.shield_outlined),
       ],
     );
   }
